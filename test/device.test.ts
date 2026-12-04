@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { deviceFileName, loadDeviceData, saveDeviceData, type DeviceStore } from "../src/device";
+import { deviceFileName, loadDeviceData, saveDeviceBackup, saveDeviceData, type DeviceStore } from "../src/device";
 import { DEFAULT_STATE, type NoteRecord, type SyncState } from "../src/settings";
 
 class MemoryStore implements DeviceStore {
@@ -87,4 +87,28 @@ test("a brand-new vault starts empty", async () => {
 	assert.equal(source, "fresh");
 	assert.equal(data.syncEnabled, true);
 	assert.equal(data.state.backfillDone, false);
+});
+
+test("a cut-short write falls back to the backup written after the last pass", async () => {
+	const store = new MemoryStore();
+	const data = { version: 1 as const, syncEnabled: false, state: stateWith({ notes: { a: note("Wave/A.md") }, deleted: { gone: true } }) };
+	await saveDeviceData(store, "mac00000", data);
+	await saveDeviceBackup(store, "mac00000", data);
+	await store.write(deviceFileName("mac00000"), '{"version":1,"state":{"no');
+	const loaded = await loadDeviceData(store, "mac00000", null);
+	assert.equal(loaded.source, "own-backup");
+	assert.equal(loaded.data.syncEnabled, false);
+	assert.equal(loaded.data.state.deleted.gone, true);
+});
+
+test("another device's unreadable file does not stop this one from starting", async () => {
+	const store = new MemoryStore();
+	await saveDeviceData(store, "other000", { version: 1, syncEnabled: true, state: stateWith({}) });
+	const read = store.read.bind(store);
+	store.read = async (name: string) => {
+		if (name === deviceFileName("other000")) throw new Error("EIO");
+		return read(name);
+	};
+	const { source } = await loadDeviceData(store, "mac00000", null);
+	assert.equal(source, "fresh");
 });

@@ -18,7 +18,7 @@ import {
 	TFolder,
 } from "obsidian";
 import { WaveApiError, WaveClient, type HttpTransport } from "./api";
-import { DeviceStateUnreadable, loadDeviceData, saveDeviceData, type DeviceStateSource, type DeviceStore } from "./device";
+import { DeviceStateUnreadable, loadDeviceData, saveDeviceBackup, saveDeviceData, type DeviceStateSource, type DeviceStore } from "./device";
 import {
 	AUTHORIZE_URL,
 	DEFAULT_SETTINGS,
@@ -56,6 +56,11 @@ const FOCUS_SYNC_MIN_GAP_MS = 60 * 1000;
 const DEVICE_ID_KEY = "wave-ai-device-id";
 /** Copies of tracked notes arriving in one session before the user is told. One or two can be the user's own doing. */
 const COPY_NOTICE_AFTER = 3;
+/**
+ * How long a delete waits before other devices are told. A move often arrives as a delete followed
+ * by the file reappearing; by then the note is tracked again and nothing is shared.
+ */
+const SHARE_DELETE_DELAY_MS = 10_000;
 
 /** Obsidian's requestUrl: no CORS, works on desktop and mobile. */
 const obsidianTransport: HttpTransport = async (req) => {
@@ -175,6 +180,16 @@ export default class WaveAIPlugin extends Plugin {
 	private settingsSavesWaiting = 0;
 	/** Set when this device's state file exists but can't be read: nothing syncs, nothing is saved over it. */
 	private stateUnreadable = false;
+	private stateSave: Promise<void> | null = null;
+	/** Local settings work in progress (a token being checked): the file on disk must not replace it. */
+	private settingsHold = 0;
+	/** The token changed under a running pass: restart the walk once that pass has stopped. */
+	private resetWalkAfterPass = false;
+	private deletesToShare = new Set<string>();
+	private shareTimer: number | null = null;
+	shareDeleteDelayMs = SHARE_DELETE_DELAY_MS;
+	/** Copies seen this session, by recording: where a note went if its tracked file then disappears. */
+	private recentCopies = new Map<string, string>();
 
 	async onload(): Promise<void> {
 		await this.loadPersisted();
@@ -243,6 +258,7 @@ export default class WaveAIPlugin extends Plugin {
 		this.app.workspace.onLayoutReady(() => {
 			this.watchVault();
 			this.scheduleInterval();
+			this.settleInheritedState();
 			if (this.settings.token && this.settings.syncOnStartup && this.syncOnThisDevice) void this.sync("startup");
 		});
 
@@ -255,6 +271,8 @@ export default class WaveAIPlugin extends Plugin {
 
 	onunload(): void {
 		this.engine?.abort();
+		void this.settingTab?.commitFolder();
+		if (this.shareTimer !== null) window.clearTimeout(this.shareTimer);
 	}
 
 	// --- Persistence -------------------------------------------------------------------------------
@@ -284,17 +302,48 @@ export default class WaveAIPlugin extends Plugin {
 			return;
 		}
 		const source = this.stateSource;
-		const deletedElsewhere = this.applySharedDeletes();
 		this.logLine(`device ${this.deviceId.slice(0, 8)}: state from ${source}, ${Object.keys(this.state.notes).length} notes tracked`);
-		if (source === "legacy" || source === "other-device") {
-			// The record came from another device, which may have kept its notes in a different folder.
-			// Read every recording in full once, so each note is found where this device's settings put
-			// it. Unlike "Rebuild notes" this keeps the list of notes the user deleted.
+		if (source !== "own") await this.saveState();
+	}
+
+	/**
+	 * Once the vault is loaded: apply deletions other devices shared, and if this device's record
+	 * came from another device and doesn't fit the vault (notes missing, or the same recording in two
+	 * files), read every recording in full once so each note is found where the settings put it.
+	 * Unlike "Rebuild notes" this keeps the list of notes the user deleted. A record that fits the
+	 * vault, which is every single-device upgrade, costs nothing.
+	 */
+	private settleInheritedState(): void {
+		if (this.stateUnreadable) return;
+		let changed = this.applySharedDeletes();
+		if ((this.stateSource === "legacy" || this.stateSource === "other-device") && !this.state.rebuildPending && this.recordDisagreesWithVault()) {
+			this.logLine("the inherited record doesn't match this vault; reading every recording once");
 			this.state.backfillDone = false;
 			this.state.backfillCursor = null;
 			this.state.rebuildPending = true;
+			changed = true;
 		}
-		if (source !== "own" || deletedElsewhere) await this.saveState();
+		if (changed) void this.saveState();
+	}
+
+	private recordDisagreesWithVault(): boolean {
+		for (const record of Object.values(this.state.notes)) {
+			if (!(this.app.vault.getAbstractFileByPath(record.path) instanceof TFile)) return true;
+		}
+		const seen = new Set<string>();
+		for (const file of this.app.vault.getMarkdownFiles()) {
+			const id = this.waveIdInCache(file);
+			if (!id) continue;
+			if (seen.has(id)) return true;
+			seen.add(id);
+		}
+		return false;
+	}
+
+	/** A note's wave_id from Obsidian's index, without reading the file. */
+	private waveIdInCache(file: TFile): string | null {
+		const id: unknown = this.app.metadataCache.getFileCache(file)?.frontmatter?.wave_id;
+		return typeof id === "string" && id ? id : null;
 	}
 
 	private pluginDir(): string {
@@ -340,11 +389,20 @@ export default class WaveAIPlugin extends Plugin {
 	/** This device's own record of the vault, to its own file. */
 	saveState(): Promise<void> {
 		if (this.stateUnreadable) return Promise.resolve();
-		const run = this.stateWrite.then(() =>
-			saveDeviceData(this.deviceStore(), this.deviceId, { version: 1, syncEnabled: this.syncOnThisDevice, state: this.state }),
-		);
+		// Saves asked for while one is being written share the next write: the engine saves after
+		// every note, and the file is rewritten whole each time.
+		if (this.stateSave) return this.stateSave;
+		const run = this.stateWrite.then(() => {
+			this.stateSave = null;
+			return saveDeviceData(this.deviceStore(), this.deviceId, this.deviceData());
+		});
+		this.stateSave = run;
 		this.stateWrite = run.catch(() => {});
 		return run;
+	}
+
+	private deviceData() {
+		return { version: 1 as const, syncEnabled: this.syncOnThisDevice, state: this.state };
 	}
 
 	async savePersisted(): Promise<void> {
@@ -369,7 +427,7 @@ export default class WaveAIPlugin extends Plugin {
 
 	private async readSettingsFromDisk(): Promise<void> {
 		// A change made here is waiting to be written: the file is the older of the two.
-		if (this.settingsSavesWaiting > 0) return;
+		if (this.settingsSavesWaiting > 0 || this.settingsHold > 0) return;
 		const revision = this.settingsRevision;
 		let raw: Partial<PersistedData> | null;
 		try {
@@ -379,7 +437,7 @@ export default class WaveAIPlugin extends Plugin {
 		}
 		if (!raw || typeof raw !== "object" || !raw.settings) return;
 		// A setting changed here while the file was being read: ours is newer and is about to be saved.
-		if (revision !== this.settingsRevision) return;
+		if (revision !== this.settingsRevision || this.settingsHold > 0) return;
 		this.legacyState = raw.state;
 		this.sharedDeleted = { ...(raw.deleted ?? {}) };
 		if (this.applySharedDeletes()) void this.saveState();
@@ -396,37 +454,97 @@ export default class WaveAIPlugin extends Plugin {
 		this.settings = next;
 		this.logLine(`settings changed on disk (${changed.filter((k) => k !== "token" && k !== "pendingState").join(", ") || "account"}); folder=${next.baseFolder}`);
 		if (tokenChanged) {
-			// A different account or token: start the walk over but keep what we know about the vault.
-			this.state.backfillDone = false;
-			this.state.backfillCursor = null;
-			this.state.newestSeen = null;
-			this.state.lastError = null;
 			this.authNoticeShown = false;
-			// Stop a pass that started with the old token before it asks the new account about old notes.
-			this.engine?.abort();
-			void this.saveState();
+			if (this.engine?.isRunning) {
+				// Stop a pass that started with the old token before it asks the new account about old
+				// notes, and restart the walk only once it has let go of the state.
+				this.engine.abort();
+				this.resetWalkAfterPass = true;
+			} else {
+				this.resetWalk();
+				void this.saveState();
+			}
 		}
 		if (changed.includes("syncIntervalMinutes") && this.intervalId !== null) this.scheduleInterval();
 		this.renderStatus();
 		this.settingTab?.refresh();
 	}
 
-	/** Deletions made on other devices: stop tracking those notes here and never write them again. */
+	/** A different account or token: start the walk over but keep what we know about the vault. */
+	private resetWalk(): void {
+		this.state.backfillDone = false;
+		this.state.backfillCursor = null;
+		this.state.newestSeen = null;
+		this.state.lastError = null;
+	}
+
+	/**
+	 * Deletions made on other devices: never write those notes again here. A note whose file is still
+	 * in this vault is left tracked: if it really was deleted, the sync tool removes the file and the
+	 * delete is seen here first-hand; if it wasn't (the other device saw a move as a delete), nothing
+	 * is lost.
+	 */
 	private applySharedDeletes(): boolean {
+		if (!this.watchingVault) return false; // the vault isn't loaded yet: "file missing" would mean nothing
 		let changed = false;
 		for (const id of Object.keys(this.sharedDeleted)) {
-			if (this.state.deleted[id] && !this.state.notes[id]) continue;
-			delete this.state.notes[id];
-			delete this.state.forgotten[id];
+			const record = this.state.notes[id];
+			if (!record && this.state.deleted[id]) continue;
+			if (record && this.app.vault.getAbstractFileByPath(record.path) instanceof TFile) continue;
+			if (record) {
+				delete this.state.notes[id];
+				if (record.hash) this.state.forgotten[id] = record.hash;
+			}
 			this.state.deleted[id] = true;
 			changed = true;
 		}
 		return changed;
 	}
 
+	/** Tell the other devices about notes deleted here, once it's clear they didn't just move. */
+	private shareDeletesLater(ids: string[]): void {
+		for (const id of ids) this.deletesToShare.add(id);
+		if (this.shareTimer !== null) window.clearTimeout(this.shareTimer);
+		this.shareTimer = window.setTimeout(() => {
+			this.shareTimer = null;
+			let shared = false;
+			for (const id of this.deletesToShare) {
+				if (!this.state.deleted[id] || this.state.notes[id] || this.sharedDeleted[id]) continue;
+				this.sharedDeleted[id] = true;
+				shared = true;
+			}
+			this.deletesToShare.clear();
+			if (shared) void this.saveSettings();
+		}, this.shareDeleteDelayMs);
+	}
+
+	/** Where another file for this recording is, outside the path that was just deleted. */
+	private twinFinder(gonePath: string, goneIsFolder: boolean): (id: string) => string | null {
+		const gone = (path: string) => path === gonePath || (goneIsFolder && path.startsWith(`${gonePath}/`));
+		let index: Map<string, string> | null = null;
+		return (id) => {
+			const recent = this.recentCopies.get(id);
+			if (recent && !gone(recent) && this.app.vault.getAbstractFileByPath(recent) instanceof TFile) return recent;
+			if (!index) {
+				index = new Map();
+				for (const file of this.app.vault.getMarkdownFiles()) {
+					if (gone(file.path)) continue;
+					const waveId = this.waveIdInCache(file);
+					if (waveId && !index.has(waveId)) index.set(waveId, file.path);
+				}
+			}
+			return index.get(id) ?? null;
+		};
+	}
+
 	/** "Rebuild notes": re-read everything and bring back notes the user removed, on every device. */
 	rebuild(): void {
+		if (this.stateUnreadable || !this.syncOnThisDevice || !this.settings.token) {
+			void this.sync("rebuild"); // says why not
+			return;
+		}
 		this.engine.scheduleRebuild();
+		this.deletesToShare.clear();
 		if (Object.keys(this.sharedDeleted).length) {
 			this.sharedDeleted = {};
 			void this.saveSettings();
@@ -507,6 +625,13 @@ export default class WaveAIPlugin extends Plugin {
 				new Notice(`Wave sync failed: ${error instanceof Error ? error.message : String(error)}`, 8000);
 			}
 		} finally {
+			if (this.resetWalkAfterPass) {
+				this.resetWalkAfterPass = false;
+				this.resetWalk();
+				void this.saveState();
+			}
+			// A second copy of the record, written apart from the main file.
+			if (!this.stateUnreadable) void saveDeviceBackup(this.deviceStore(), this.deviceId, this.deviceData()).catch(() => {});
 			this.renderStatus();
 			this.settingTab?.renderStatus();
 		}
@@ -555,6 +680,7 @@ export default class WaveAIPlugin extends Plugin {
 
 	statusText(): string {
 		if (!this.settings.token) return "Wave: not connected";
+		if (this.stateUnreadable) return "Wave: paused, restart Obsidian";
 		if (!this.syncOnThisDevice) return "Wave: off on this device";
 		const p = this.progress;
 		if (p.phase === "waiting") return `Wave: ${p.message ?? "waiting"}`;
@@ -576,25 +702,23 @@ export default class WaveAIPlugin extends Plugin {
 		this.registerEvent(
 			this.app.vault.on("delete", (file: TAbstractFile) => {
 				const before = new Set(Object.keys(this.state.deleted));
-				if (!this.engine.noteDeleted(file.path, file instanceof TFolder)) return;
+				const isFolder = file instanceof TFolder;
+				if (!this.engine.noteDeleted(file.path, isFolder, this.twinFinder(file.path, isFolder))) return;
 				void this.saveState();
-				let shared = false;
-				for (const id of Object.keys(this.state.deleted)) {
-					if (before.has(id) || this.sharedDeleted[id]) continue;
-					this.sharedDeleted[id] = true;
-					shared = true;
-				}
-				if (shared) void this.saveSettings();
+				const fresh = Object.keys(this.state.deleted).filter((id) => !before.has(id));
+				if (fresh.length) this.shareDeletesLater(fresh);
 			}),
 		);
 		this.registerEvent(
 			this.app.vault.on("create", (file: TAbstractFile) => {
 				if (!(file instanceof TFile) || file.extension !== "md") return;
 				if (this.engine.sessionIdForPath(file.path)) return;
-				void this.app.vault.cachedRead(file).then((content) => {
+				void this.app.vault.cachedRead(file).catch(() => "").then((content) => {
 					if (!content.includes("wave_id:")) return;
 					const original = this.engine.copyOf(file.path, content);
 					if (original) {
+						const id = waveIdOf(content);
+						if (id) this.recentCopies.set(id, file.path);
 						this.copySeen(file.path, original);
 						return;
 					}
@@ -655,17 +779,14 @@ export default class WaveAIPlugin extends Plugin {
 		if (!trimmed) return false;
 		const previous = this.settings.token;
 		this.settings.token = trimmed;
+		this.settingsHold += 1;
 		try {
-			const account = await this.client.account();
+			const account = await this.client.account().finally(() => {
+				this.settingsHold -= 1;
+			});
 			this.settings.accountEmail = account.email ?? "";
 			this.settings.pendingState = "";
-			if (previous !== trimmed) {
-				// A different account or token: start the walk over but keep what we know about the vault.
-				this.state.backfillDone = false;
-				this.state.backfillCursor = null;
-				this.state.newestSeen = null;
-				this.state.lastError = null;
-			}
+			if (previous !== trimmed) this.resetWalk();
 			await this.savePersisted();
 			new Notice(
 				account.email ? `Connected to Wave as ${account.email}. Syncing ${account.session_count} recordings…` : "Connected to Wave.",

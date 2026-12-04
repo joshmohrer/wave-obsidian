@@ -112,7 +112,12 @@ export async function loadDeviceData(
 	}
 	others.sort((a, b) => b.mtime - a.mtime);
 	for (const file of others) {
-		const other = parse(await store.read(file.name));
+		let other: DeviceData | null = null;
+		try {
+			other = parse(await store.read(file.name));
+		} catch {
+			other = null;
+		}
 		// Whether to sync is each device's own choice; a new device starts on.
 		if (other) return { data: { version: 1, syncEnabled: true, state: inherited(other.state) }, source: "other-device" };
 	}
@@ -125,4 +130,9 @@ export async function loadDeviceData(
 
 export async function saveDeviceData(store: DeviceStore, deviceId: string, data: DeviceData): Promise<void> {
 	await store.write(deviceFileName(deviceId), JSON.stringify(data));
+}
+
+/** A second copy, written at a different moment from the main file so one cut-short write can't take both. */
+export async function saveDeviceBackup(store: DeviceStore, deviceId: string, data: DeviceData): Promise<void> {
+	await store.write(deviceBackupName(deviceId), JSON.stringify(data));
 }

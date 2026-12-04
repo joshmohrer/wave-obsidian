@@ -87,6 +87,9 @@ export class FakeVault {
 	emit(name: string, ...args: unknown[]): void {
 		for (const fn of this.listeners[name] ?? []) fn(...args);
 	}
+	getMarkdownFiles(): TFile[] {
+		return [...this.files.keys()].filter((p) => p.endsWith(".md")).map((p) => new TFile(p));
+	}
 	getAbstractFileByPath(path: string): TAbstractFile | null {
 		if (this.files.has(path)) return new TFile(path);
 		if (this.folders.has(path)) return new TFolder(path);
@@ -142,6 +145,13 @@ export class FakeApp {
 		trashFile: async (file: TFile) => {
 			this.vault.files.delete(file.path);
 			this.vault.emit("delete", file);
+		},
+	};
+	/** Obsidian's index of each note's properties. */
+	metadataCache = {
+		getFileCache: (file: TFile) => {
+			const match = (this.vault.files.get(file.path) ?? "").match(/^---\n[\s\S]*?^wave_id:\s*"?([^"\n]+?)"?\s*$/m);
+			return match ? { frontmatter: { wave_id: match[1] } } : null;
 		},
 	};
 	workspace = {

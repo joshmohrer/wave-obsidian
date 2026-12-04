@@ -253,6 +253,7 @@ test("a note deleted on one device while the other is closed stays deleted there
 	const macApp = new FakeApp();
 	writeData(macApp, { baseFolder: "Meetings" });
 	const mac = await open(macApp);
+	mac.plugin.shareDeleteDelayMs = 0;
 	await mac.plugin.sync("manual");
 	const phoneApp = new FakeApp();
 	phoneApp.vault.raw.set(DATA, { ...macApp.vault.raw.get(DATA)! });
@@ -326,4 +327,82 @@ test("a settings change made here while the file is being re-read is not lost", 
 	await Promise.all([reading, saving]);
 	assert.equal(device.plugin.settings.baseFolder, "Mine");
 	assert.equal(readData(app).settings.baseFolder, "Mine");
+});
+
+test("a move that arrives as a new file and then a delete is followed, not treated as a deletion", async () => {
+	const recordings = wave([recording(1), recording(2)]);
+	const macApp = new FakeApp();
+	writeData(macApp, { baseFolder: "Meetings" });
+	const mac = await open(macApp);
+	mac.plugin.shareDeleteDelayMs = 0;
+	await mac.plugin.sync("manual");
+
+	// Another device moved the notes into "Archive"; the sync tool delivers that as creates, then deletes.
+	for (const [path, content] of [...macApp.vault.files]) await macApp.vault.receive(path.replace("Meetings/", "Archive/"), content);
+	for (const path of paths(macApp)) if (path.startsWith("Meetings/")) await macApp.vault.remove(path);
+	await new Promise((resolve) => setTimeout(resolve, 5));
+	await mac.plugin.saveSettings();
+
+	assert.deepEqual(tracked(mac), ["Archive/Session 1.md", "Archive/Session 2.md"]);
+	assert.deepEqual(mac.plugin.state.deleted, {});
+	assert.equal(readData(macApp).deleted, undefined, "no deletion is announced to other devices");
+
+	// The notes stay live: a change in Wave still reaches them where they now are.
+	recordings[0].title = "Session 1 renamed";
+	await mac.plugin.sync("interval");
+	assert.match(macApp.vault.files.get("Archive/Session 1.md") ?? "", /Session 1 renamed/);
+	assert.equal(macApp.vault.files.size, 2);
+});
+
+test("a delete followed by the note reappearing is never announced to other devices", async () => {
+	wave([recording(1)]);
+	const app = new FakeApp();
+	writeData(app, { baseFolder: "Meetings" });
+	const mac = await open(app);
+	mac.plugin.shareDeleteDelayMs = 20;
+	await mac.plugin.sync("manual");
+	const content = app.vault.files.get("Meetings/Session 1.md") ?? "";
+	await app.vault.remove("Meetings/Session 1.md");
+	await app.vault.receive("Elsewhere/Session 1.md", content);
+	await new Promise((resolve) => setTimeout(resolve, 40));
+	await mac.plugin.saveSettings();
+	assert.deepEqual(tracked(mac), ["Elsewhere/Session 1.md"]);
+	assert.equal(readData(app).deleted, undefined);
+});
+
+test("a deletion shared by another device never untracks a note whose file is still here", async () => {
+	wave([recording(1)]);
+	const app = new FakeApp();
+	writeData(app, { baseFolder: "Meetings" });
+	const mac = await open(app);
+	await mac.plugin.sync("manual");
+	const data = readData(app);
+	app.vault.raw.set(DATA, { text: JSON.stringify({ ...data, deleted: { s1: true } }), mtime: 50 });
+	await mac.plugin.onExternalSettingsChange();
+	assert.deepEqual(tracked(mac), ["Meetings/Session 1.md"]);
+	assert.deepEqual(mac.plugin.state.deleted, {});
+});
+
+test("a single-device upgrade from 1.0.10 does not re-read the whole library", async () => {
+	wave([recording(1), recording(2), recording(3)]);
+	const scratch = new FakeApp();
+	writeData(scratch, { baseFolder: "Meetings" });
+	const source = await open(scratch);
+	await source.plugin.sync("manual");
+
+	const app = new FakeApp();
+	for (const [path, content] of scratch.vault.files) app.vault.files.set(path, content);
+	writeData(app, { baseFolder: "Meetings" }, JSON.parse(JSON.stringify(source.plugin.state)));
+	const calls: string[] = [];
+	const handler = network.handler;
+	network.handler = (req) => {
+		calls.push(new URL(req.url).pathname);
+		return handler(req);
+	};
+	const upgraded = await open(app);
+	assert.equal(upgraded.plugin.state.rebuildPending, false);
+	await upgraded.plugin.sync("interval");
+	assert.ok(!calls.includes("/v1/sessions/bulk"), "nothing is read in full");
+	assert.equal(app.vault.files.size, 3);
+	assert.match(upgraded.plugin.diagnosticsText(), /state from: legacy/);
 });

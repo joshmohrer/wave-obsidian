@@ -801,3 +801,38 @@ test("copyOf spots a second copy of a tracked note and nothing else", async () =
 	assert.equal(h.engine.copyOf("Notes/plain.md", "# no frontmatter"), null);
 	assert.equal(h.engine.copyOf("Notes/other.md", '---\nwave_id: "unknown"\n---\n'), null);
 });
+
+test("a note adopted from another device is never written over when the user has edited it", async () => {
+	// The Mac wrote the notes; the user added to one; the files reached a second device by sync.
+	const h = harness();
+	await h.engine.run("manual");
+	const path = "Wave/2026-10-03 Session 2.md";
+	const edited = `${h.vault.files.get(path)}\nWhat I promised to send.\n`;
+	const h2 = harness();
+	h2.vault.files = new Map(h.vault.files);
+	h2.vault.files.set(path, edited);
+	// Seen as it arrives, and again by a pass.
+	assert.equal(h2.engine.adoptIfWaveNote(path, edited), true);
+	await h2.engine.run("manual");
+	h2.wave.sessions[1].summary = "Summary 2, regenerated";
+	h2.wave.sessions[1].title = "Session 2 retitled";
+	const result = await h2.engine.run("interval");
+	assert.equal(h2.vault.files.get(path), edited);
+	assert.equal(result?.updated, 0);
+	// An unedited adopted note still follows Wave once its content has been seen to match.
+	h2.wave.sessions[0].summary = "Summary 1, regenerated";
+	h2.wave.sessions[0].duration_seconds = 999;
+	const next = await h2.engine.run("interval");
+	assert.equal(next?.updated, 1);
+	assert.match(h2.vault.files.get("Wave/2026-10-02 Session 1.md") ?? "", /Summary 1, regenerated/);
+});
+
+test("a tracked note whose file goes away while a twin remains follows the twin", async () => {
+	const h = harness();
+	await h.engine.run("manual");
+	const changed = h.engine.noteDeleted("Wave", true, (id) => (id === "s2" ? "Archive/Session 2.md" : null));
+	assert.equal(changed, true);
+	assert.equal(h.state.notes.s2.path, "Archive/Session 2.md");
+	assert.equal(h.state.notes.s2.managedPath, "");
+	assert.deepEqual(Object.keys(h.state.deleted).sort(), ["s1", "s3"]);
+});

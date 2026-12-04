@@ -187,15 +187,30 @@ export class SyncEngine {
 
 	// --- Vault hooks -------------------------------------------------------------------------------
 
-	/** The user deleted a file or folder from the vault. Matching notes are never recreated. */
-	noteDeleted(path: string, isFolder: boolean): boolean {
+	/**
+	 * The user deleted a file or folder from the vault. Matching notes are never recreated.
+	 *
+	 * `twinFor` says where another file for the same recording still is, if there is one. Sync tools
+	 * often deliver a move as "new file appears, old file disappears"; with a twin still in the vault
+	 * this was a move (or a spare copy going away), not the user deleting the note.
+	 */
+	noteDeleted(path: string, isFolder: boolean, twinFor?: (id: string) => string | null): boolean {
 		let changed = false;
 		for (const [id, record] of Object.entries(this.state.notes)) {
 			if (record.path === path || (isFolder && record.path.startsWith(`${path}/`))) {
-				delete this.state.notes[id];
-				delete this.state.forgotten[id];
-				this.state.deleted[id] = true;
+				const twin = twinFor?.(id) ?? null;
 				changed = true;
+				if (twin) {
+					this.log(`note for ${id} left ${record.path}; following the copy at ${twin}`);
+					record.path = twin;
+					record.managedPath = ""; // put there by someone else: never moved by the plugin
+					continue;
+				}
+				delete this.state.notes[id];
+				// Remember what was last written: if the note comes back, edits are judged against it.
+				if (record.hash) this.state.forgotten[id] = record.hash;
+				else delete this.state.forgotten[id];
+				this.state.deleted[id] = true;
 			}
 		}
 		return changed;
@@ -230,7 +245,10 @@ export class SyncEngine {
 			path,
 			// A file the user placed is never moved by the plugin; one found where the plugin would put it is.
 			managedPath: opts.managed ? path : "",
-			hash: hashText(normaliseForHash(content)),
+			// What the plugin last wrote here is unknown (another device wrote it, and the user may have
+			// edited it since). Empty means: only touch this note once it is seen to hold exactly what
+			// Wave would write.
+			hash: "",
 			title: "",
 			timestamp: null,
 			durationSeconds: -1,
@@ -635,6 +653,8 @@ export class SyncEngine {
 			const currentHash = hashText(normaliseForHash(current));
 			// Not an edit if the file already holds exactly what Wave would write now (another device wrote it).
 			const userEdited = currentHash !== tracked.hash && currentHash !== hash;
+			// An adopted note that holds exactly today's content: now its baseline is known.
+			if (!tracked.hash && currentHash === hash) tracked.hash = hash;
 
 			tracked.title = detail.title;
 			tracked.timestamp = detail.timestamp;
