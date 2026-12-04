@@ -246,6 +246,17 @@ export class SyncEngine {
 		return true;
 	}
 
+	/**
+	 * A file carrying the wave_id of a recording this device already tracks somewhere else: a second
+	 * copy of the same note. Returns where the tracked one is, or null when the file is not a copy.
+	 */
+	copyOf(path: string, content: string): string | null {
+		const id = waveIdOf(content);
+		if (!id) return null;
+		const existing = this.state.notes[id];
+		return existing && existing.path !== path ? existing.path : null;
+	}
+
 	/** Session id for a vault path, if the plugin wrote it. */
 	sessionIdForPath(path: string): string | null {
 		for (const [id, record] of Object.entries(this.state.notes)) {
@@ -603,18 +614,27 @@ export class SyncEngine {
 		if (this.state.deleted[id]) return "skipped";
 
 		if (tracked) {
+			if (tracked.path === tracked.managedPath && target !== tracked.path) {
+				if (await this.holdsSameRecording(target, id)) {
+					// This recording's note is already where it belongs (another device wrote or moved it
+					// there). Follow that one instead of moving ours next to it under a second name; the
+					// file left behind is a plain copy the user can remove.
+					this.log(`note for ${id} is already at ${target}; following it and leaving the copy at ${tracked.path}`);
+					tracked.path = target;
+					tracked.managedPath = target;
+				} else {
+					const dest = await this.uniquePath(target, id, detail.timestamp);
+					await this.deps.io.ensureFolder(parentOf(dest));
+					await this.deps.io.rename(tracked.path, dest);
+					tracked.path = dest;
+					tracked.managedPath = dest;
+				}
+			}
+
 			const current = await this.deps.io.read(tracked.path);
 			const currentHash = hashText(normaliseForHash(current));
 			// Not an edit if the file already holds exactly what Wave would write now (another device wrote it).
 			const userEdited = currentHash !== tracked.hash && currentHash !== hash;
-
-			if (tracked.path === tracked.managedPath && target !== tracked.path) {
-				const dest = await this.uniquePath(target, id, detail.timestamp);
-				await this.deps.io.ensureFolder(parentOf(dest));
-				await this.deps.io.rename(tracked.path, dest);
-				tracked.path = dest;
-				tracked.managedPath = dest;
-			}
 
 			tracked.title = detail.title;
 			tracked.timestamp = detail.timestamp;
@@ -666,6 +686,16 @@ export class SyncEngine {
 		const base = this.settings.baseFolder?.trim() || "Wave";
 		const segments = folder ? folderPath(folder, this.folderCache).map((name) => sanitizeName(name, "Folder")) : [];
 		return joinPath(base, ...segments, `${noteBaseName(session, this.settings.fileNameStyle)}.md`);
+	}
+
+	/** Whether the file at `path` is a note for recording `id` (by its wave_id property). */
+	private async holdsSameRecording(path: string, id: string): Promise<boolean> {
+		if (!(await this.deps.io.exists(path))) return false;
+		try {
+			return waveIdOf(await this.deps.io.read(path)) === id;
+		} catch {
+			return false; // a folder, or unreadable
+		}
 	}
 
 	/**

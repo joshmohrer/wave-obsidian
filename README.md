@@ -57,6 +57,7 @@ Prefer not to use the browser flow? Create an API token at [app.wave.co → Sett
 - **Your history, your choice.** Sync everything, or only the last 30, 90 or 365 days. Big libraries sync in the background at Wave's API rate; the status bar shows progress.
 - Changed the content options (transcript, action items, notes)? Press **Rebuild notes** to apply them to existing notes. Edited notes still stay as they are.
 - **Newest first.** Every note's created and modified time is the recording's time, so sort the file explorer by *Modified time (new to old)* and your latest recording sits at the top. (Notes written by versions before 1.0.8 pick this up on their next full read; press **Rebuild notes** to do them all at once.)
+- **More than one device.** The plugin's settings travel with your vault (Obsidian Sync with plugin settings on, iCloud and the like), so every device uses the same folder, and a change made on one reaches the others even while they're open. Each device keeps its own record of which note is where, in a file of its own beside the settings, so devices never trip over each other. If your sync tool already carries the vault everywhere, one device pulling from Wave is enough: turn off **Sync on this device** on the others and they still get every note.
 - Missing something? **Rebuild notes** also brings back notes you removed, and **Copy diagnostics** (Settings → Wave AI, or the command palette) copies a short, token-free report you can send to support@wave.co.
 
 ## Settings
@@ -69,6 +70,7 @@ Prefer not to use the browser flow? Create an API token at [app.wave.co → Sett
 | Transcript | folded | Folded, expanded, or left out |
 | Action items / Your notes | on | Include them in the note |
 | Recordings to sync | everything | Or the last 30 / 90 / 365 days |
+| Sync on this device | on | Kept per device. Turn it off where another device already pulls from Wave |
 | Check every | 5 minutes | 1, 5, 15 or 60 minutes |
 | When a recording is deleted in Wave | keep the note | Or move it to trash (only if you haven't edited it) |
 

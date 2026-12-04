@@ -739,3 +739,65 @@ test("the baseline of a missing note survives a failed pass", async () => {
 	assert.equal(result?.keptEdits, 1);
 	assert.equal(h.vault.files.get(path), edited);
 });
+
+test("a tracked note whose twin already sits in the new folder follows the twin instead of making a third file", async () => {
+	// Two devices shared one record but used different folders: this device's notes are under
+	// "Old", and another device already wrote the same recordings under "Meetings".
+	const h = harness({ settings: { baseFolder: "Old" } });
+	await h.engine.run("manual");
+	assert.equal(h.vault.files.size, 3);
+	for (const [path, content] of [...h.vault.files]) h.vault.files.set(path.replace(/^Old\//, "Meetings/"), content);
+	assert.equal(h.vault.files.size, 6);
+
+	h.settings.baseFolder = "Meetings";
+	h.engine.scheduleRebuild();
+	await h.engine.run("rebuild");
+
+	assert.equal(h.vault.files.size, 6, "no third copy, nothing deleted");
+	for (const record of Object.values(h.state.notes)) {
+		assert.match(record.path, /^Meetings\/2026-10-0\d Session \d\.md$/);
+		assert.equal(record.managedPath, record.path);
+	}
+	// The copies left in "Old" belong to nobody: removing that folder marks nothing as deleted.
+	assert.equal(h.engine.noteDeleted("Old", true), false);
+	assert.deepEqual(h.state.deleted, {});
+	// And the pass after that is quiet.
+	const again = await h.engine.run("interval");
+	assert.equal(again?.created, 0);
+	assert.equal(again?.updated, 0);
+});
+
+test("following a twin never writes over edits the user made in it", async () => {
+	const h = harness({ settings: { baseFolder: "Old" } });
+	await h.engine.run("manual");
+	const edited = `${h.vault.files.get("Old/2026-10-03 Session 2.md")}\nMy own notes.\n`;
+	h.vault.files.set("Meetings/2026-10-03 Session 2.md", edited);
+	h.settings.baseFolder = "Meetings";
+	h.wave.sessions[1].summary = "Summary 2, revised";
+	h.engine.scheduleRebuild();
+	const result = await h.engine.run("rebuild");
+	assert.equal(h.state.notes.s2.path, "Meetings/2026-10-03 Session 2.md");
+	assert.equal(h.vault.files.get("Meetings/2026-10-03 Session 2.md"), edited);
+	assert.equal(result?.keptEdits, 1);
+});
+
+test("with no twin in the way, a folder change still moves the note", async () => {
+	const h = harness({ settings: { baseFolder: "Old" } });
+	await h.engine.run("manual");
+	h.settings.baseFolder = "Meetings";
+	h.engine.scheduleRebuild();
+	await h.engine.run("rebuild");
+	assert.equal(h.vault.files.size, 3);
+	assert.ok([...h.vault.files.keys()].every((p) => p.startsWith("Meetings/")));
+});
+
+test("copyOf spots a second copy of a tracked note and nothing else", async () => {
+	const h = harness();
+	await h.engine.run("manual");
+	const path = "Wave/2026-10-03 Session 2.md";
+	const content = h.vault.files.get(path) ?? "";
+	assert.equal(h.engine.copyOf("Meetings (Wave)/Session 2.md", content), path);
+	assert.equal(h.engine.copyOf(path, content), null);
+	assert.equal(h.engine.copyOf("Notes/plain.md", "# no frontmatter"), null);
+	assert.equal(h.engine.copyOf("Notes/other.md", '---\nwave_id: "unknown"\n---\n'), null);
+});

@@ -1,0 +1,10 @@
+{
+	"extends": "../tsconfig.json",
+	"compilerOptions": {
+		"baseUrl": ".",
+		"paths": {
+			"obsidian": ["./support/obsidian.ts"]
+		}
+	},
+	"include": ["./**/*.ts", "../src/**/*.ts"]
+}

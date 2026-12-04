@@ -18,6 +18,7 @@ import {
 	TFolder,
 } from "obsidian";
 import { WaveApiError, WaveClient, type HttpTransport } from "./api";
+import { DeviceStateUnreadable, loadDeviceData, saveDeviceData, type DeviceStateSource, type DeviceStore } from "./device";
 import {
 	AUTHORIZE_URL,
 	DEFAULT_SETTINGS,
@@ -29,18 +30,32 @@ import {
 	type SyncState,
 	type WaveSettings,
 } from "./settings";
-import { SyncEngine, type SyncProgress, type SyncReason, type VaultIO, type WriteTimes } from "./sync";
+import { SyncEngine, waveIdOf, type SyncProgress, type SyncReason, type VaultIO, type WriteTimes } from "./sync";
 
 const ICON_ID = "wave-ai";
 const ICON_SVG =
 	'<svg viewBox="0 0 19 26" fill="currentColor" xmlns="http://www.w3.org/2000/svg"><path d="M11.5175 23.2939C12.092 23.2939 12.5585 23.761 12.5585 24.3359C12.5585 24.9109 12.092 25.3779 11.5175 25.3779H7.10245C6.52808 25.3777 6.06241 24.9108 6.06241 24.3359C6.06243 23.7611 6.52809 23.2941 7.10245 23.2939H11.5175ZM16.3661 15.041C16.5306 14.4911 17.1114 14.1792 17.663 14.3438C18.2125 14.5083 18.5268 15.0895 18.3603 15.6416C17.1694 19.6099 13.4476 22.3809 9.30948 22.3809C5.17139 22.3808 1.44951 19.6099 0.258701 15.6416C0.0942688 15.0917 0.40652 14.5105 0.955966 14.3438C1.50545 14.1792 2.08623 14.4912 2.25284 15.041C3.18124 18.1346 6.083 20.2968 9.30948 20.2969C12.536 20.2969 15.4377 18.1367 16.3661 15.041ZM9.30851 0C12.8036 0 15.6347 2.8354 15.6347 6.33105V13.041C15.6347 16.5387 12.8015 19.3721 9.30851 19.3721C5.81361 19.3719 2.98235 16.5366 2.98233 13.041V6.33105C2.98233 2.83342 5.81568 0.000167258 9.30851 0ZM9.56046 6.27246C9.51871 5.98311 9.10126 5.98313 9.05948 6.27246L8.9462 7.03516C8.77336 8.21835 7.84531 9.14741 6.663 9.32031L5.90128 9.43262C5.61193 9.47428 5.61193 9.89291 5.90128 9.93457L6.663 10.0479C7.84536 10.2208 8.77343 11.1497 8.9462 12.333L9.05948 13.0947C9.10111 13.3843 9.51883 13.3843 9.56046 13.0947L9.67276 12.333C9.84554 11.1497 10.7746 10.2208 11.9569 10.0479L12.7187 9.93457C13.0078 9.89276 13.0078 9.47436 12.7187 9.43262L11.9569 9.32031C10.7746 9.14741 9.84556 8.2184 9.67276 7.03516L9.56046 6.27246ZM12.6327 4.13281C12.6116 3.99162 12.4087 3.99158 12.3876 4.13281L12.3339 4.50586C12.2485 5.085 11.7943 5.53763 11.2177 5.62305L10.8446 5.67676C10.7036 5.6979 10.7036 5.90174 10.8446 5.92285L11.2177 5.97656C11.7964 6.06197 12.2485 6.5167 12.3339 7.09375L12.3876 7.46582C12.4084 7.60748 12.6119 7.60748 12.6327 7.46582L12.6874 7.09375C12.7727 6.51473 13.2262 6.06211 13.8026 5.97656L14.1757 5.92285C14.3172 5.90202 14.3172 5.69762 14.1757 5.67676L13.8026 5.62305C13.2241 5.53751 12.7727 5.0828 12.6874 4.50586L12.6327 4.13281Z"/></svg>';
 
+/**
+ * data.json: settings only. Sync tools carry this file between devices, so nothing a single device
+ * keeps for itself belongs in it (see device.ts). `state` is what 1.0.10 and older stored here; it
+ * is read once to start a device's own record and otherwise passed through untouched, so a device
+ * still on an older version keeps the list of notes its user deleted.
+ */
 interface PersistedData {
 	settings: Partial<WaveSettings>;
-	state: Partial<SyncState>;
+	state?: Partial<SyncState>;
+	/**
+	 * Recordings whose note the user deleted, on any device. Shared on purpose: the delete reaches
+	 * the other devices as a missing file, which on its own looks like a note to write again.
+	 */
+	deleted?: Record<string, true>;
 }
 
 const FOCUS_SYNC_MIN_GAP_MS = 60 * 1000;
+const DEVICE_ID_KEY = "wave-ai-device-id";
+/** Copies of tracked notes arriving in one session before the user is told. One or two can be the user's own doing. */
+const COPY_NOTICE_AFTER = 3;
 
 /** Obsidian's requestUrl: no CORS, works on desktop and mobile. */
 const obsidianTransport: HttpTransport = async (req) => {
@@ -145,6 +160,21 @@ export default class WaveAIPlugin extends Plugin {
 	private lastSyncStartedAt = 0;
 	private authNoticeShown = false;
 	private watchingVault = false;
+	/** Whether this device pulls from Wave. Kept per device, not in the synced settings. */
+	syncOnThisDevice = true;
+	private deviceId = "";
+	private stateSource: DeviceStateSource = "fresh";
+	private legacyState: Partial<SyncState> | undefined;
+	private settingsWrite: Promise<void> = Promise.resolve();
+	private stateWrite: Promise<void> = Promise.resolve();
+	private copiesSeen = 0;
+	private copyNoticeShown = false;
+	private sharedDeleted: Record<string, true> = {};
+	/** Counts local settings changes, so a read from disk that started before one is thrown away. */
+	private settingsRevision = 0;
+	private settingsSavesWaiting = 0;
+	/** Set when this device's state file exists but can't be read: nothing syncs, nothing is saved over it. */
+	private stateUnreadable = false;
 
 	async onload(): Promise<void> {
 		await this.loadPersisted();
@@ -156,7 +186,7 @@ export default class WaveAIPlugin extends Plugin {
 			io: new ObsidianVaultIO(this.app),
 			settings: () => this.settings,
 			state: this.state,
-			save: () => this.savePersisted(),
+			save: () => this.saveState(),
 			onProgress: (progress) => {
 				this.progress = progress;
 				this.renderStatus();
@@ -193,9 +223,8 @@ export default class WaveAIPlugin extends Plugin {
 			id: "rebuild-notes",
 			name: "Rebuild notes from Wave",
 			callback: () => {
-				this.engine.scheduleRebuild();
 				new Notice("Wave will re-read every recording and bring back notes you removed. Notes you edited are left alone.");
-				void this.sync("rebuild");
+				this.rebuild();
 			},
 		});
 		this.addCommand({
@@ -214,11 +243,11 @@ export default class WaveAIPlugin extends Plugin {
 		this.app.workspace.onLayoutReady(() => {
 			this.watchVault();
 			this.scheduleInterval();
-			if (this.settings.token && this.settings.syncOnStartup) void this.sync("startup");
+			if (this.settings.token && this.settings.syncOnStartup && this.syncOnThisDevice) void this.sync("startup");
 		});
 
 		this.registerDomEvent(window, "focus", () => {
-			if (!this.settings.token) return;
+			if (!this.settings.token || !this.syncOnThisDevice) return;
 			if (Date.now() - this.lastSyncStartedAt < FOCUS_SYNC_MIN_GAP_MS) return;
 			void this.sync("focus");
 		});
@@ -233,15 +262,187 @@ export default class WaveAIPlugin extends Plugin {
 	private async loadPersisted(): Promise<void> {
 		const raw = ((await this.loadData()) ?? {}) as Partial<PersistedData>;
 		this.settings = { ...DEFAULT_SETTINGS, ...(raw.settings ?? {}) };
-		this.state = { ...DEFAULT_STATE, notes: {}, deleted: {}, forgotten: {}, ...(raw.state ?? {}) };
-		if (!this.state.notes) this.state.notes = {};
-		if (!this.state.deleted) this.state.deleted = {};
-		if (!this.state.forgotten) this.state.forgotten = {};
+		this.legacyState = raw.state;
+
+		let id = this.app.loadLocalStorage(DEVICE_ID_KEY) as unknown;
+		if (typeof id !== "string" || !/^[A-Za-z0-9]{8,}$/.test(id)) {
+			id = randomState();
+			this.app.saveLocalStorage(DEVICE_ID_KEY, id);
+		}
+		this.deviceId = id as string;
+
+		this.sharedDeleted = { ...(raw.deleted ?? {}) };
+		try {
+			const loaded = await loadDeviceData(this.deviceStore(), this.deviceId, raw.state);
+			this.state = loaded.data.state;
+			this.syncOnThisDevice = loaded.data.syncEnabled;
+			this.stateSource = loaded.source;
+		} catch (error) {
+			if (!(error instanceof DeviceStateUnreadable)) throw error;
+			this.stateUnreadable = true;
+			this.logLine(`this device's state file could not be read (${error.message}); sync is paused until Obsidian restarts`);
+			return;
+		}
+		const source = this.stateSource;
+		const deletedElsewhere = this.applySharedDeletes();
+		this.logLine(`device ${this.deviceId.slice(0, 8)}: state from ${source}, ${Object.keys(this.state.notes).length} notes tracked`);
+		if (source === "legacy" || source === "other-device") {
+			// The record came from another device, which may have kept its notes in a different folder.
+			// Read every recording in full once, so each note is found where this device's settings put
+			// it. Unlike "Rebuild notes" this keeps the list of notes the user deleted.
+			this.state.backfillDone = false;
+			this.state.backfillCursor = null;
+			this.state.rebuildPending = true;
+		}
+		if (source !== "own" || deletedElsewhere) await this.saveState();
+	}
+
+	private pluginDir(): string {
+		return normalizePath(this.manifest.dir ?? `${this.app.vault.configDir}/plugins/${this.manifest.id}`);
+	}
+
+	private deviceStore(): DeviceStore {
+		const adapter = this.app.vault.adapter;
+		const dir = this.pluginDir();
+		return {
+			read: async (name) => {
+				const path = `${dir}/${name}`;
+				return (await adapter.exists(path)) ? adapter.read(path) : null;
+			},
+			write: (name, text) => adapter.write(`${dir}/${name}`, text),
+			list: async () => {
+				const listed = await adapter.list(dir);
+				const out: { name: string; mtime: number }[] = [];
+				for (const path of listed.files) {
+					const stat = await adapter.stat(path);
+					out.push({ name: path.slice(path.lastIndexOf("/") + 1), mtime: stat?.mtime ?? 0 });
+				}
+				return out;
+			},
+		};
+	}
+
+	/** Settings, to data.json. Writes run one at a time so a later save never lands before an earlier one. */
+	saveSettings(): Promise<void> {
+		this.settingsRevision += 1;
+		this.settingsSavesWaiting += 1;
+		const run = this.settingsWrite.then(() => {
+			this.settingsSavesWaiting -= 1;
+			const data: PersistedData = { settings: this.settings };
+			if (this.legacyState) data.state = this.legacyState;
+			if (Object.keys(this.sharedDeleted).length) data.deleted = this.sharedDeleted;
+			return this.saveData(data);
+		});
+		this.settingsWrite = run.catch(() => {});
+		return run;
+	}
+
+	/** This device's own record of the vault, to its own file. */
+	saveState(): Promise<void> {
+		if (this.stateUnreadable) return Promise.resolve();
+		const run = this.stateWrite.then(() =>
+			saveDeviceData(this.deviceStore(), this.deviceId, { version: 1, syncEnabled: this.syncOnThisDevice, state: this.state }),
+		);
+		this.stateWrite = run.catch(() => {});
+		return run;
 	}
 
 	async savePersisted(): Promise<void> {
-		const data: PersistedData = { settings: this.settings, state: this.state };
-		await this.saveData(data);
+		await Promise.all([this.saveSettings(), this.saveState()]);
+	}
+
+	/** Obsidian calls this when a sync tool (or anything else) changed data.json under the running app. */
+	async onExternalSettingsChange(): Promise<void> {
+		await this.reloadSettings();
+	}
+
+	/**
+	 * Take the settings on disk as the truth. Without this a device that is already open keeps the
+	 * folder it started with and writes notes there while every other device uses the new one.
+	 */
+	private reloadSettings(): Promise<void> {
+		// In line with the writes, so a read never overlaps one.
+		const run = this.settingsWrite.then(() => this.readSettingsFromDisk());
+		this.settingsWrite = run.catch(() => {});
+		return run;
+	}
+
+	private async readSettingsFromDisk(): Promise<void> {
+		// A change made here is waiting to be written: the file is the older of the two.
+		if (this.settingsSavesWaiting > 0) return;
+		const revision = this.settingsRevision;
+		let raw: Partial<PersistedData> | null;
+		try {
+			raw = (await this.loadData()) as Partial<PersistedData> | null;
+		} catch {
+			return; // half-written by the sync tool; the next change or pass reads it again
+		}
+		if (!raw || typeof raw !== "object" || !raw.settings) return;
+		// A setting changed here while the file was being read: ours is newer and is about to be saved.
+		if (revision !== this.settingsRevision) return;
+		this.legacyState = raw.state;
+		this.sharedDeleted = { ...(raw.deleted ?? {}) };
+		if (this.applySharedDeletes()) void this.saveState();
+		const next: WaveSettings = { ...DEFAULT_SETTINGS, ...raw.settings };
+		// A sign-in started on this device is still waiting for its answer.
+		if (this.settings.pendingState && !next.pendingState) next.pendingState = this.settings.pendingState;
+
+		const before = this.settings as unknown as Record<string, unknown>;
+		const after = next as unknown as Record<string, unknown>;
+		const changed = Object.keys(after).filter((key) => JSON.stringify(before[key]) !== JSON.stringify(after[key]));
+		if (!changed.length) return;
+
+		const tokenChanged = this.settings.token !== next.token;
+		this.settings = next;
+		this.logLine(`settings changed on disk (${changed.filter((k) => k !== "token" && k !== "pendingState").join(", ") || "account"}); folder=${next.baseFolder}`);
+		if (tokenChanged) {
+			// A different account or token: start the walk over but keep what we know about the vault.
+			this.state.backfillDone = false;
+			this.state.backfillCursor = null;
+			this.state.newestSeen = null;
+			this.state.lastError = null;
+			this.authNoticeShown = false;
+			// Stop a pass that started with the old token before it asks the new account about old notes.
+			this.engine?.abort();
+			void this.saveState();
+		}
+		if (changed.includes("syncIntervalMinutes") && this.intervalId !== null) this.scheduleInterval();
+		this.renderStatus();
+		this.settingTab?.refresh();
+	}
+
+	/** Deletions made on other devices: stop tracking those notes here and never write them again. */
+	private applySharedDeletes(): boolean {
+		let changed = false;
+		for (const id of Object.keys(this.sharedDeleted)) {
+			if (this.state.deleted[id] && !this.state.notes[id]) continue;
+			delete this.state.notes[id];
+			delete this.state.forgotten[id];
+			this.state.deleted[id] = true;
+			changed = true;
+		}
+		return changed;
+	}
+
+	/** "Rebuild notes": re-read everything and bring back notes the user removed, on every device. */
+	rebuild(): void {
+		this.engine.scheduleRebuild();
+		if (Object.keys(this.sharedDeleted).length) {
+			this.sharedDeleted = {};
+			void this.saveSettings();
+		}
+		void this.sync("rebuild");
+	}
+
+	async setSyncOnThisDevice(on: boolean): Promise<void> {
+		if (this.syncOnThisDevice === on) return;
+		this.syncOnThisDevice = on;
+		if (!on) this.engine.abort();
+		await this.saveState();
+		this.logLine(`sync on this device: ${on ? "on" : "off"}`);
+		this.renderStatus();
+		this.settingTab?.renderStatus();
+		if (on && this.settings.token) void this.sync("manual");
 	}
 
 	// --- Sync --------------------------------------------------------------------------------------
@@ -253,7 +454,7 @@ export default class WaveAIPlugin extends Plugin {
 		}
 		const minutes = Math.max(1, Math.round(this.settings.syncIntervalMinutes || 5));
 		this.intervalId = window.setInterval(() => {
-			if (this.settings.token) void this.sync("interval");
+			if (this.settings.token && this.syncOnThisDevice) void this.sync("interval");
 		}, minutes * 60 * 1000);
 		this.registerInterval(this.intervalId);
 	}
@@ -263,11 +464,28 @@ export default class WaveAIPlugin extends Plugin {
 			if (reason === "manual") new Notice("Connect Wave in Settings → Wave AI first.");
 			return;
 		}
+		const asked = reason === "manual" || reason === "rebuild" || reason === "connect";
+		if (this.stateUnreadable) {
+			if (asked) new Notice("Wave couldn't read its sync record on this device. Restart Obsidian and try again.", 8000);
+			return;
+		}
+		if (!this.syncOnThisDevice) {
+			if (asked) new Notice("Wave sync is off on this device. Turn it on in Settings → Wave AI.", 8000);
+			return;
+		}
 		if (this.engine.isRunning) {
 			if (reason === "manual") new Notice("Wave is already syncing.");
 			return;
 		}
+		// Never write notes into a folder name the user is still typing.
+		if (this.settingTab?.folderEditPending) {
+			if (!asked) return;
+			await this.settingTab.commitFolder();
+		}
 		this.lastSyncStartedAt = Date.now();
+		// Another device may have changed the settings since this one last read them.
+		await this.reloadSettings();
+		if (!this.settings.token || this.engine.isRunning) return;
 		try {
 			const result = await this.engine.run(reason);
 			this.authNoticeShown = false;
@@ -314,6 +532,7 @@ export default class WaveAIPlugin extends Plugin {
 		const lines = [
 			`Wave AI for Obsidian ${this.manifest.version} · Obsidian ${apiVersion} · ${Platform.isMobile ? "mobile" : "desktop"} · ${new Date().toISOString()}`,
 			`account: ${s.accountEmail || "(not connected)"} · token: ${s.token ? "present" : "none"}`,
+			`device: ${this.deviceId.slice(0, 8)} · sync on this device: ${this.syncOnThisDevice ? "on" : "off"} · state from: ${this.stateSource} · copies seen: ${this.copiesSeen}`,
 			`settings: folder=${s.baseFolder} mirrorFolders=${s.mirrorFolders} names=${s.fileNameStyle} transcript=${s.transcript} history=${s.history} every=${s.syncIntervalMinutes}m onStartup=${s.syncOnStartup} onWaveDelete=${s.onWaveDelete}`,
 			`state: tracked=${notes.length} removed=${Object.keys(st.deleted).length} newestNote=${newest ?? "none"} newestSeen=${st.newestSeen ?? "none"} backfillDone=${st.backfillDone} cursor=${st.backfillCursor ?? "none"} rebuildPending=${st.rebuildPending}`,
 			`last sync: ${iso(st.lastSyncAt)} · last error: ${st.lastError ?? "none"} · deep refresh: ${iso(st.lastDeepRefreshAt)} · phase now: ${this.progress.phase}`,
@@ -336,6 +555,7 @@ export default class WaveAIPlugin extends Plugin {
 
 	statusText(): string {
 		if (!this.settings.token) return "Wave: not connected";
+		if (!this.syncOnThisDevice) return "Wave: off on this device";
 		const p = this.progress;
 		if (p.phase === "waiting") return `Wave: ${p.message ?? "waiting"}`;
 		if (p.phase === "backfill") {
@@ -355,7 +575,16 @@ export default class WaveAIPlugin extends Plugin {
 		this.watchingVault = true;
 		this.registerEvent(
 			this.app.vault.on("delete", (file: TAbstractFile) => {
-				if (this.engine.noteDeleted(file.path, file instanceof TFolder)) void this.savePersisted();
+				const before = new Set(Object.keys(this.state.deleted));
+				if (!this.engine.noteDeleted(file.path, file instanceof TFolder)) return;
+				void this.saveState();
+				let shared = false;
+				for (const id of Object.keys(this.state.deleted)) {
+					if (before.has(id) || this.sharedDeleted[id]) continue;
+					this.sharedDeleted[id] = true;
+					shared = true;
+				}
+				if (shared) void this.saveSettings();
 			}),
 		);
 		this.registerEvent(
@@ -363,14 +592,42 @@ export default class WaveAIPlugin extends Plugin {
 				if (!(file instanceof TFile) || file.extension !== "md") return;
 				if (this.engine.sessionIdForPath(file.path)) return;
 				void this.app.vault.cachedRead(file).then((content) => {
-					if (content.includes("wave_id:") && this.engine.adoptIfWaveNote(file.path, content)) void this.savePersisted();
+					if (!content.includes("wave_id:")) return;
+					const original = this.engine.copyOf(file.path, content);
+					if (original) {
+						this.copySeen(file.path, original);
+						return;
+					}
+					if (!this.engine.adoptIfWaveNote(file.path, content)) return;
+					void this.saveState();
+					// The note is back (restored, or put back by hand): it is no longer deleted anywhere.
+					const id = waveIdOf(content);
+					if (id && this.sharedDeleted[id]) {
+						delete this.sharedDeleted[id];
+						void this.saveSettings();
+					}
 				});
 			}),
 		);
 		this.registerEvent(
 			this.app.vault.on("rename", (file: TAbstractFile, oldPath: string) => {
-				if (this.engine.noteRenamed(oldPath, file.path, file instanceof TFolder)) void this.savePersisted();
+				if (this.engine.noteRenamed(oldPath, file.path, file instanceof TFolder)) void this.saveState();
 			}),
+		);
+	}
+
+	/**
+	 * A second copy of a note this device already tracks turned up. One can be the user duplicating a
+	 * note; several in a row means another device is writing Wave notes somewhere else.
+	 */
+	private copySeen(path: string, original: string): void {
+		this.copiesSeen += 1;
+		this.logLine(`copy of a tracked note appeared: ${path} (tracked at ${original})`);
+		if (this.copyNoticeShown || this.copiesSeen < COPY_NOTICE_AFTER) return;
+		this.copyNoticeShown = true;
+		new Notice(
+			`Wave: copies of notes you already have in “${this.settings.baseFolder || "Wave"}” are arriving from another device. Update the Wave plugin there, or turn off “Sync on this device” on all but one device (Settings → Wave AI).`,
+			15000,
 		);
 	}
 
@@ -379,7 +636,7 @@ export default class WaveAIPlugin extends Plugin {
 	startConnect(): void {
 		const state = randomState();
 		this.settings.pendingState = state;
-		void this.savePersisted();
+		void this.saveSettings();
 		window.open(`${AUTHORIZE_URL}?state=${encodeURIComponent(state)}`);
 	}
 
@@ -440,6 +697,10 @@ export default class WaveAIPlugin extends Plugin {
 	}
 }
 
+/** Not a key of the synced settings: answered from the device's own record. */
+const SYNC_ON_THIS_DEVICE = "syncOnThisDevice";
+const FOLDER_COMMIT_DELAY_MS = 1500;
+
 const SYNC_INTERVALS: Record<string, string> = { "1": "1 minute", "5": "5 minutes", "15": "15 minutes", "60": "Hour" };
 
 /** Settings on 1.13+ come from getSettingDefinitions (searchable); older apps get the same rows from display(). */
@@ -464,6 +725,8 @@ class DiagnosticsModal extends Modal {
 
 class WaveSettingTab extends PluginSettingTab {
 	private statusEl: HTMLElement | null = null;
+	private pendingFolder: string | null = null;
+	private folderTimer: number | null = null;
 
 	constructor(app: App, private readonly plugin: WaveAIPlugin) {
 		super(app, plugin);
@@ -487,18 +750,54 @@ class WaveSettingTab extends PluginSettingTab {
 	}
 
 	getControlValue(key: string): unknown {
+		if (key === SYNC_ON_THIS_DEVICE) return this.plugin.syncOnThisDevice;
+		if (key === "baseFolder" && this.pendingFolder !== null) return this.pendingFolder;
 		const settings = this.plugin.settings as unknown as Record<string, unknown>;
 		if (key === "syncIntervalMinutes") return String(settings[key]);
 		return settings[key];
 	}
 
 	async setControlValue(key: string, value: unknown): Promise<void> {
+		if (key === SYNC_ON_THIS_DEVICE) {
+			await this.plugin.setSyncOnThisDevice(Boolean(value));
+			return;
+		}
+		if (key === "baseFolder") {
+			// Typed a letter at a time: wait until the user stops, so "Mee" never becomes a folder
+			// (here, or on every other device once the setting syncs).
+			this.pendingFolder = typeof value === "string" ? value : "";
+			if (this.folderTimer !== null) window.clearTimeout(this.folderTimer);
+			this.folderTimer = window.setTimeout(() => void this.commitFolder(), FOLDER_COMMIT_DELAY_MS);
+			return;
+		}
 		const settings = this.plugin.settings as unknown as Record<string, unknown>;
-		if (key === "baseFolder") settings[key] = normalizePath((typeof value === "string" ? value : "").trim() || "Wave");
-		else if (key === "syncIntervalMinutes") settings[key] = Number(value) || 5;
+		if (key === "syncIntervalMinutes") settings[key] = Number(value) || 5;
 		else settings[key] = value;
-		await this.plugin.savePersisted();
+		await this.plugin.saveSettings();
 		if (key === "syncIntervalMinutes") this.plugin.scheduleInterval();
+	}
+
+	get folderEditPending(): boolean {
+		return this.pendingFolder !== null;
+	}
+
+	/** Save the folder the user typed. */
+	async commitFolder(): Promise<void> {
+		if (this.folderTimer !== null) {
+			window.clearTimeout(this.folderTimer);
+			this.folderTimer = null;
+		}
+		if (this.pendingFolder === null) return;
+		const folder = normalizePath(this.pendingFolder.trim() || "Wave");
+		this.pendingFolder = null;
+		if (folder === this.plugin.settings.baseFolder) return;
+		this.plugin.settings.baseFolder = folder;
+		await this.plugin.saveSettings();
+	}
+
+	hide(): void {
+		void this.commitFolder();
+		super.hide();
 	}
 
 	getSettingDefinitions(): SettingDefinitionItem[] {
@@ -584,8 +883,7 @@ class WaveSettingTab extends PluginSettingTab {
 						render: (setting) => {
 							setting.addButton((button) =>
 								button.setButtonText("Rebuild notes").onClick(() => {
-									plugin.engine.scheduleRebuild();
-									void plugin.sync("rebuild");
+									plugin.rebuild();
 								}),
 							);
 						},
@@ -596,6 +894,11 @@ class WaveSettingTab extends PluginSettingTab {
 				type: "group",
 				heading: "Syncing",
 				items: [
+					{
+						name: "Sync on this device",
+						desc: "This setting is kept per device. If a sync tool (Obsidian Sync, iCloud) already carries your vault between devices, one device pulling from Wave is enough: turn this off on the others and they still get every note.",
+						control: { type: "toggle", key: SYNC_ON_THIS_DEVICE },
+					},
 					{
 						name: "Recordings to sync",
 						desc: "Older recordings are skipped. New ones always sync.",
