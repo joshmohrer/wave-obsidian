@@ -149,6 +149,8 @@ export class FakeApp {
 	};
 	/** Obsidian's index of each note's properties. */
 	metadataCache = {
+		on: () => ({}),
+		offref: () => {},
 		getFileCache: (file: TFile) => {
 			const match = (this.vault.files.get(file.path) ?? "").match(/^---\n[\s\S]*?^wave_id:\s*"?([^"\n]+?)"?\s*$/m);
 			return match ? { frontmatter: { wave_id: match[1] } } : null;

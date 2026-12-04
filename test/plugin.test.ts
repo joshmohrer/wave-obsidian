@@ -239,9 +239,11 @@ test("copies arriving from a device that writes somewhere else raise one notice"
 	const app = new FakeApp();
 	writeData(app, { baseFolder: "Meetings" });
 	const mac = await open(app);
+	mac.plugin.copyNoticeDelayMs = 0;
 	await mac.plugin.sync("manual");
 	notices.length = 0;
 	for (const [path, content] of [...app.vault.files]) await app.vault.receive(path.replace("Meetings/", "Meetings (Wave)/"), content);
+	await new Promise((resolve) => setTimeout(resolve, 5));
 	assert.equal(notices.length, 1);
 	assert.match(notices[0], /copies of notes you already have in “Meetings”/);
 	assert.deepEqual(tracked(mac), ["Meetings/Session 1.md", "Meetings/Session 2.md", "Meetings/Session 3.md"]);
@@ -405,4 +407,47 @@ test("a single-device upgrade from 1.0.10 does not re-read the whole library", a
 	assert.ok(!calls.includes("/v1/sessions/bulk"), "nothing is read in full");
 	assert.equal(app.vault.files.size, 3);
 	assert.match(upgraded.plugin.diagnosticsText(), /state from: legacy/);
+});
+
+test("connecting a different Wave account never trashes the first account's notes", async () => {
+	wave([recording(1), recording(2)]);
+	const app = new FakeApp();
+	writeData(app, { baseFolder: "Meetings", onWaveDelete: "trash", accountEmail: "first@example.com" });
+	const device = await open(app);
+	await device.plugin.sync("manual");
+	assert.equal(app.vault.files.size, 2);
+
+	// Another account, with its own recordings and none of the first one's.
+	const other = [{ ...recording(7), id: "other7", title: "Other 7" }];
+	wave(other);
+	const handler = network.handler;
+	network.handler = (req) =>
+		new URL(req.url).pathname === "/v1/account" ? { status: 200, text: JSON.stringify({ email: "second@example.com", session_count: 1 }) } : handler(req);
+	assert.equal(await device.plugin.useToken("wave_api_second"), true);
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	await device.plugin.sync("interval");
+	assert.deepEqual(paths(app), ["Meetings/Other 7.md", "Meetings/Session 1.md", "Meetings/Session 2.md"]);
+	assert.deepEqual(tracked(device), ["Meetings/Other 7.md"]);
+});
+
+test("Rebuild notes during a running pass is refused, and the deleted list is kept", async () => {
+	wave([recording(1), recording(2)]);
+	const app = new FakeApp();
+	writeData(app, { baseFolder: "Meetings" });
+	const device = await open(app);
+	device.plugin.shareDeleteDelayMs = 0;
+	await device.plugin.sync("manual");
+	await app.vault.remove("Meetings/Session 1.md");
+	const running = device.plugin.sync("interval");
+	for (let i = 0; i < 500 && !device.plugin.engine.isRunning; i++) await Promise.resolve();
+	assert.equal(device.plugin.engine.isRunning, true, "caught the pass mid-run");
+	notices.length = 0;
+	device.plugin.rebuild();
+	assert.match(notices[0] ?? "", /syncing right now/);
+	assert.equal(device.plugin.state.deleted.s1, true);
+	await running;
+	assert.deepEqual(paths(app), ["Meetings/Session 2.md"]);
+	device.plugin.rebuild();
+	await new Promise((resolve) => setTimeout(resolve, 20));
+	assert.equal(app.vault.files.size, 2);
 });

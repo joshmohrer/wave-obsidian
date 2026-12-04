@@ -103,6 +103,8 @@ export class SyncEngine {
 	private running = false;
 	private abortRequested = false;
 	private folderCache = new Map<string, WaveFolder>();
+	/** The token this pass started with. */
+	private runToken = "";
 	private result: SyncResult = this.freshResult();
 
 	constructor(private readonly deps: SyncDeps) {}
@@ -127,6 +129,14 @@ export class SyncEngine {
 		return this.deps.state;
 	}
 
+	/**
+	 * The pass was told to stop, or the account changed under it. Answers fetched from here on may
+	 * come from a different account, so nothing may be written, moved or trashed on their strength.
+	 */
+	private get stale(): boolean {
+		return this.abortRequested || this.settings.token !== this.runToken;
+	}
+
 	private now(): number {
 		return this.deps.now ? this.deps.now() : Date.now();
 	}
@@ -149,6 +159,7 @@ export class SyncEngine {
 		if (!this.settings.token) return null;
 		this.running = true;
 		this.abortRequested = false;
+		this.runToken = this.settings.token;
 		this.result = this.freshResult();
 		this.log(`sync start (${reason})`);
 		try {
@@ -601,6 +612,7 @@ export class SyncEngine {
 				}
 			}
 		}
+		if (this.stale) return "skipped";
 		if (detail.processing_status && detail.processing_status !== "completed") return "skipped";
 		tracked = this.state.notes[id]; // a vault event may have adopted or removed the note during the fetch
 		if (detail.phone?.ongoing) return "skipped";
@@ -766,6 +778,8 @@ export class SyncEngine {
 		} catch (error) {
 			if (!(error instanceof WaveApiError && error.code === "not_found")) return;
 		}
+		// "Not found" from another account says nothing about this note.
+		if (this.stale) return;
 		const record = this.state.notes[id];
 		if (!record) return;
 		if (this.settings.onWaveDelete === "trash" && (await this.deps.io.exists(record.path))) {

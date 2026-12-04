@@ -188,6 +188,8 @@ export default class WaveAIPlugin extends Plugin {
 	private deletesToShare = new Set<string>();
 	private shareTimer: number | null = null;
 	shareDeleteDelayMs = SHARE_DELETE_DELAY_MS;
+	copyNoticeDelayMs = SHARE_DELETE_DELAY_MS;
+	private copyCheckTimer: number | null = null;
 	/** Copies seen this session, by recording: where a note went if its tracked file then disappears. */
 	private recentCopies = new Map<string, string>();
 
@@ -237,10 +239,7 @@ export default class WaveAIPlugin extends Plugin {
 		this.addCommand({
 			id: "rebuild-notes",
 			name: "Rebuild notes from Wave",
-			callback: () => {
-				new Notice("Wave will re-read every recording and bring back notes you removed. Notes you edited are left alone.");
-				this.rebuild();
-			},
+			callback: () => this.rebuild(),
 		});
 		this.addCommand({
 			id: "copy-diagnostics",
@@ -259,6 +258,12 @@ export default class WaveAIPlugin extends Plugin {
 			this.watchVault();
 			this.scheduleInterval();
 			this.settleInheritedState();
+			// Obsidian may still be indexing note properties at this point; look again once it has.
+			const resolved = this.app.metadataCache.on("resolved", () => {
+				this.app.metadataCache.offref(resolved);
+				this.settleInheritedState();
+			});
+			this.registerEvent(resolved);
 			if (this.settings.token && this.settings.syncOnStartup && this.syncOnThisDevice) void this.sync("startup");
 		});
 
@@ -272,7 +277,9 @@ export default class WaveAIPlugin extends Plugin {
 	onunload(): void {
 		this.engine?.abort();
 		void this.settingTab?.commitFolder();
-		if (this.shareTimer !== null) window.clearTimeout(this.shareTimer);
+		// Closing inside the waiting time: tell the other devices now rather than never.
+		this.shareDeletesNow();
+		if (this.copyCheckTimer !== null) window.clearTimeout(this.copyCheckTimer);
 	}
 
 	// --- Persistence -------------------------------------------------------------------------------
@@ -451,10 +458,12 @@ export default class WaveAIPlugin extends Plugin {
 		if (!changed.length) return;
 
 		const tokenChanged = this.settings.token !== next.token;
+		const previousEmail = this.settings.accountEmail;
 		this.settings = next;
 		this.logLine(`settings changed on disk (${changed.filter((k) => k !== "token" && k !== "pendingState").join(", ") || "account"}); folder=${next.baseFolder}`);
 		if (tokenChanged) {
 			this.authNoticeShown = false;
+			this.forgetNotesOfOtherAccount(previousEmail, next.accountEmail);
 			if (this.engine?.isRunning) {
 				// Stop a pass that started with the old token before it asks the new account about old
 				// notes, and restart the walk only once it has let go of the state.
@@ -468,6 +477,19 @@ export default class WaveAIPlugin extends Plugin {
 		if (changed.includes("syncIntervalMinutes") && this.intervalId !== null) this.scheduleInterval();
 		this.renderStatus();
 		this.settingTab?.refresh();
+	}
+
+	/**
+	 * A different Wave account was connected. Its library has none of the old account's recordings,
+	 * so the old notes must stop being tracked: otherwise every one of them looks "deleted in Wave"
+	 * (and, with that option on, is moved to trash). The files stay exactly as they are.
+	 */
+	private forgetNotesOfOtherAccount(before: string, after: string): void {
+		if (!before || !after || before.toLowerCase() === after.toLowerCase()) return;
+		const count = Object.keys(this.state.notes).length;
+		for (const id of Object.keys(this.state.notes)) delete this.state.notes[id];
+		for (const id of Object.keys(this.state.forgotten)) delete this.state.forgotten[id];
+		this.logLine(`account changed; ${count} notes from the previous account are no longer tracked (files untouched)`);
 	}
 
 	/** A different account or token: start the walk over but keep what we know about the vault. */
@@ -505,17 +527,20 @@ export default class WaveAIPlugin extends Plugin {
 	private shareDeletesLater(ids: string[]): void {
 		for (const id of ids) this.deletesToShare.add(id);
 		if (this.shareTimer !== null) window.clearTimeout(this.shareTimer);
-		this.shareTimer = window.setTimeout(() => {
-			this.shareTimer = null;
-			let shared = false;
-			for (const id of this.deletesToShare) {
-				if (!this.state.deleted[id] || this.state.notes[id] || this.sharedDeleted[id]) continue;
-				this.sharedDeleted[id] = true;
-				shared = true;
-			}
-			this.deletesToShare.clear();
-			if (shared) void this.saveSettings();
-		}, this.shareDeleteDelayMs);
+		this.shareTimer = window.setTimeout(() => this.shareDeletesNow(), this.shareDeleteDelayMs);
+	}
+
+	private shareDeletesNow(): void {
+		if (this.shareTimer !== null) window.clearTimeout(this.shareTimer);
+		this.shareTimer = null;
+		let shared = false;
+		for (const id of this.deletesToShare) {
+			if (!this.state.deleted[id] || this.state.notes[id] || this.sharedDeleted[id]) continue;
+			this.sharedDeleted[id] = true;
+			shared = true;
+		}
+		this.deletesToShare.clear();
+		if (shared) void this.saveSettings();
 	}
 
 	/** Where another file for this recording is, outside the path that was just deleted. */
@@ -543,6 +568,12 @@ export default class WaveAIPlugin extends Plugin {
 			void this.sync("rebuild"); // says why not
 			return;
 		}
+		if (this.engine.isRunning) {
+			// The running pass would finish and clear the request, after the deleted list was already emptied.
+			new Notice("Wave is syncing right now. Run Rebuild notes again when it finishes.", 8000);
+			return;
+		}
+		new Notice("Wave will re-read every recording and bring back notes you removed. Notes you edited are left alone.");
 		this.engine.scheduleRebuild();
 		this.deletesToShare.clear();
 		if (Object.keys(this.sharedDeleted).length) {
@@ -747,12 +778,22 @@ export default class WaveAIPlugin extends Plugin {
 	private copySeen(path: string, original: string): void {
 		this.copiesSeen += 1;
 		this.logLine(`copy of a tracked note appeared: ${path} (tracked at ${original})`);
-		if (this.copyNoticeShown || this.copiesSeen < COPY_NOTICE_AFTER) return;
-		this.copyNoticeShown = true;
-		new Notice(
-			`Wave: copies of notes you already have in “${this.settings.baseFolder || "Wave"}” are arriving from another device. Update the Wave plugin there, or turn off “Sync on this device” on all but one device (Settings → Wave AI).`,
-			15000,
-		);
+		if (this.copyNoticeShown || this.copyCheckTimer !== null || this.copiesSeen < COPY_NOTICE_AFTER) return;
+		// Wait a moment: a move arrives as copies whose originals then disappear, and those are followed.
+		this.copyCheckTimer = window.setTimeout(() => {
+			this.copyCheckTimer = null;
+			let stillCopies = 0;
+			for (const [id, copy] of this.recentCopies) {
+				const record = this.state.notes[id];
+				if (record && record.path !== copy && this.app.vault.getAbstractFileByPath(copy) instanceof TFile) stillCopies += 1;
+			}
+			if (stillCopies < COPY_NOTICE_AFTER || this.copyNoticeShown) return;
+			this.copyNoticeShown = true;
+			new Notice(
+				`Wave: copies of notes you already have in “${this.settings.baseFolder || "Wave"}” are arriving from another device. Update the Wave plugin there, or turn off “Sync on this device” on all but one device (Settings → Wave AI).`,
+				15000,
+			);
+		}, this.copyNoticeDelayMs);
 	}
 
 	// --- Connecting --------------------------------------------------------------------------------
@@ -779,14 +820,19 @@ export default class WaveAIPlugin extends Plugin {
 		if (!trimmed) return false;
 		const previous = this.settings.token;
 		this.settings.token = trimmed;
+		const previousEmail = this.settings.accountEmail;
+		// A pass running on the old token must not go on with the new one.
+		if (previous !== trimmed) this.engine.abort();
 		this.settingsHold += 1;
 		try {
-			const account = await this.client.account().finally(() => {
-				this.settingsHold -= 1;
-			});
+			const account = await this.client.account();
 			this.settings.accountEmail = account.email ?? "";
 			this.settings.pendingState = "";
-			if (previous !== trimmed) this.resetWalk();
+			if (previous !== trimmed) {
+				this.forgetNotesOfOtherAccount(previousEmail, this.settings.accountEmail);
+				if (this.engine.isRunning) this.resetWalkAfterPass = true;
+				else this.resetWalk();
+			}
 			await this.savePersisted();
 			new Notice(
 				account.email ? `Connected to Wave as ${account.email}. Syncing ${account.session_count} recordings…` : "Connected to Wave.",
@@ -803,6 +849,8 @@ export default class WaveAIPlugin extends Plugin {
 					: `Couldn't reach Wave: ${error instanceof Error ? error.message : String(error)}`;
 			new Notice(message, 8000);
 			return false;
+		} finally {
+			this.settingsHold -= 1;
 		}
 	}
 
